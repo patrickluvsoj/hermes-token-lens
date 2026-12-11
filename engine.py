@@ -36,6 +36,14 @@ PLUGIN_ROOT = Path(__file__).resolve().parent
 GUIDELINES_PATH = PLUGIN_ROOT / "suggestion-guidelines.md"
 RUBRIC_PATH = PLUGIN_ROOT / "rubric.md"
 
+# The host's plugin-LLM facade defaults to a 30s auxiliary timeout when the
+# caller passes none. A 4k-token structured generation needs longer than that:
+# a measured 3,437-token reply at 1,487 prompt tokens took 35.2s, so every
+# refresh died as APITimeoutError before it could finish (#6). The refresh runs
+# on a daemon thread (auto) or a spawned process (manual), never inline on the
+# session-finalize path, so a generous ceiling costs nobody any latency.
+LLM_TIMEOUT_DEFAULT_S = 180.0
+
 GENERATION_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -328,6 +336,12 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
     budget = int(cfg.get("meta_budget_tokens", 50000))
     threshold = float(cfg.get("score_threshold", 6))
     evolve = bool(cfg.get("evolve_rules", True))
+    try:
+        llm_timeout = float(cfg.get("llm_timeout_s", LLM_TIMEOUT_DEFAULT_S))
+    except (TypeError, ValueError):
+        llm_timeout = LLM_TIMEOUT_DEFAULT_S
+    if llm_timeout <= 0:
+        llm_timeout = LLM_TIMEOUT_DEFAULT_S
 
     with core.write_txn(conn):
         run_id = core.begin_suggestion_run(conn, kind="llm")
@@ -342,7 +356,20 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
     rubric_version, rubric_md = active_rubric(conn)
 
     spent_in = spent_out = 0
-    purposes: Dict[str, Dict[str, int]] = {}
+    purposes: Dict[str, Dict[str, Any]] = {}
+
+    def record_failure(stage: str, exc: Exception) -> None:
+        """Persist WHY an LLM stage failed onto the run row (#6): the run
+        kept model=''/0 tokens and no reason, so every failure looked like
+        an unexplained timeout in the UI and left nothing to debug."""
+        purposes[f"{stage}.error"] = {
+            "type": type(exc).__name__,
+            "message": str(exc)[:500],
+        }
+        logger.warning(
+            "token-lens: LLM refresh %s failed (%s): %s",
+            stage, type(exc).__name__, exc,
+        )
 
     def record_usage(purpose: str, usage: Any) -> None:
         nonlocal spent_in, spent_out
@@ -381,12 +408,14 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             json_schema=GENERATION_SCHEMA,
             schema_name="token_lens_suggestions",
             max_tokens=4000,
+            timeout=llm_timeout,
             purpose="token-lens.suggest",
         )
         model_used = getattr(gen, "model", "") or ""
         record_usage("token-lens.suggest", getattr(gen, "usage", None))
     except Exception as exc:
-        return finish("skipped", f"LLM unavailable: {exc}")
+        record_failure("token-lens.suggest", exc)
+        return finish("skipped", f"LLM unavailable: {type(exc).__name__}: {exc}")
 
     parsed = getattr(gen, "parsed", None)
     if not isinstance(parsed, dict):
@@ -430,6 +459,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             json_schema=EVALUATION_SCHEMA,
             schema_name="token_lens_scores",
             max_tokens=2000,
+            timeout=llm_timeout,
             purpose="token-lens.evaluate",
         )
         record_usage("token-lens.evaluate", getattr(ev, "usage", None))
@@ -446,10 +476,11 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
                     rationale=str(amendment.get("rationale", "")),
                 )
     except Exception as exc:
-        logger.warning("token-lens: evaluator failed (%s) — all candidates hidden", exc)
+        record_failure("token-lens.evaluate", exc)
 
     # ---- insert (inheritance applies; unevaluated candidates stay hidden) ----
     shown = hidden = 0
+    emitted: List[str] = []
     for i, cand in enumerate(candidates):
         score = scores_by_index.get(i, {})
         total = float(score.get("total", -1))
@@ -468,6 +499,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
         # dismiss/done inheritance works across kinds.
         fingerprint = core.canonical_fingerprint(
             str(cand.get("target", cand.get("title", ""))))
+        emitted.append(fingerprint)
         with core.write_txn(conn):
             sid = core.insert_suggestion(
                 conn, run_id=run_id, fingerprint=fingerprint,
@@ -491,5 +523,13 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             shown += 1
         else:
             hidden += 1
+
+    # Findings this pass did not emit are retired (kind-scoped), and stale
+    # shown cards age out (#7).
+    with core.write_txn(conn):
+        retired = core.retire_absent_fingerprints(conn, kind="llm", emitted=emitted)
+        core.retire_stale_shown(
+            conn, stale_after_days=float(cfg.get("stale_after_days", core.STALE_SHOWN_DAYS)))
+    purposes["lifecycle"] = {"retired_absent": retired}
 
     return finish("done", shown=shown, hidden=hidden)
