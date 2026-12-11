@@ -81,6 +81,7 @@ class _Recorder:
             cfg.setdefault("detector_min_sessions", 3)
             cfg.setdefault("detector_refresh_every", 3)
             cfg.setdefault("refresh_every", 5)
+            cfg.setdefault("llm_timeout_s", 180)
             cfg.setdefault("stale_after_days", 14)
             cfg.setdefault("retention_days", 90)
             self._config = cfg

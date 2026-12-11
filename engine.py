@@ -36,6 +36,14 @@ PLUGIN_ROOT = Path(__file__).resolve().parent
 GUIDELINES_PATH = PLUGIN_ROOT / "suggestion-guidelines.md"
 RUBRIC_PATH = PLUGIN_ROOT / "rubric.md"
 
+# The host's plugin-LLM facade defaults to a 30s auxiliary timeout when the
+# caller passes none. A 4k-token structured generation needs longer than that:
+# a measured 3,437-token reply at 1,487 prompt tokens took 35.2s, so every
+# refresh died as APITimeoutError before it could finish (#6). The refresh runs
+# on a daemon thread (auto) or a spawned process (manual), never inline on the
+# session-finalize path, so a generous ceiling costs nobody any latency.
+LLM_TIMEOUT_DEFAULT_S = 180.0
+
 GENERATION_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -328,6 +336,12 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
     budget = int(cfg.get("meta_budget_tokens", 50000))
     threshold = float(cfg.get("score_threshold", 6))
     evolve = bool(cfg.get("evolve_rules", True))
+    try:
+        llm_timeout = float(cfg.get("llm_timeout_s", LLM_TIMEOUT_DEFAULT_S))
+    except (TypeError, ValueError):
+        llm_timeout = LLM_TIMEOUT_DEFAULT_S
+    if llm_timeout <= 0:
+        llm_timeout = LLM_TIMEOUT_DEFAULT_S
 
     with core.write_txn(conn):
         run_id = core.begin_suggestion_run(conn, kind="llm")
@@ -394,6 +408,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             json_schema=GENERATION_SCHEMA,
             schema_name="token_lens_suggestions",
             max_tokens=4000,
+            timeout=llm_timeout,
             purpose="token-lens.suggest",
         )
         model_used = getattr(gen, "model", "") or ""
@@ -444,6 +459,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             json_schema=EVALUATION_SCHEMA,
             schema_name="token_lens_scores",
             max_tokens=2000,
+            timeout=llm_timeout,
             purpose="token-lens.evaluate",
         )
         record_usage("token-lens.evaluate", getattr(ev, "usage", None))
