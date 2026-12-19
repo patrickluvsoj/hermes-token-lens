@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -35,6 +36,21 @@ except ImportError:  # pragma: no cover — top-level module load
 PLUGIN_ROOT = Path(__file__).resolve().parent
 GUIDELINES_PATH = PLUGIN_ROOT / "suggestion-guidelines.md"
 RUBRIC_PATH = PLUGIN_ROOT / "rubric.md"
+
+# The default Hermes auxiliary timeout can expire during normal generation (#6).
+LLM_TIMEOUT_DEFAULT_S = 180.0
+
+
+def refresh_timeout(cfg: Dict[str, Any]) -> float:
+    raw = cfg.get("llm_timeout_s")
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return LLM_TIMEOUT_DEFAULT_S
+    if isinstance(raw, bool) or not math.isfinite(seconds) or seconds <= 0:
+        return LLM_TIMEOUT_DEFAULT_S
+    return seconds
+
 
 GENERATION_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -325,6 +341,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     Returns {"status": "done"|"skipped", "reason", "shown", "hidden", ...}.
     """
+    timeout = refresh_timeout(cfg)
     budget = int(cfg.get("meta_budget_tokens", 50000))
     threshold = float(cfg.get("score_threshold", 6))
     evolve = bool(cfg.get("evolve_rules", True))
@@ -394,6 +411,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             json_schema=GENERATION_SCHEMA,
             schema_name="token_lens_suggestions",
             max_tokens=4000,
+            timeout=timeout,
             purpose="token-lens.suggest",
         )
         model_used = getattr(gen, "model", "") or ""
@@ -444,6 +462,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
             json_schema=EVALUATION_SCHEMA,
             schema_name="token_lens_scores",
             max_tokens=2000,
+            timeout=timeout,
             purpose="token-lens.evaluate",
         )
         record_usage("token-lens.evaluate", getattr(ev, "usage", None))
