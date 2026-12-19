@@ -49,3 +49,16 @@ def test_wal_mode_and_busy_timeout(db_path):
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
     conn.close()
+
+
+def test_v2_explicit_timeout_can_be_retried(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.executescript(core._MIGRATIONS[1] + core._MIGRATIONS[2] + "PRAGMA user_version=2;")
+    conn.execute("INSERT INTO suggestion_runs(ts,kind,watermark,purpose_breakdown_json) "
+                 "VALUES (1,'llm','10',?)", ('{"token-lens.evaluate.error":{"type":"TimeoutError"}}',))
+    conn.commit()
+    conn.close()
+    migrated = core.connect(db_path)
+    assert core.latest_analysis(migrated)["stage"] == "evaluate"
+    assert migrated.execute("SELECT watermark FROM suggestion_runs").fetchone()[0] is None
+    migrated.close()

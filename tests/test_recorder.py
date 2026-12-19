@@ -151,3 +151,28 @@ def test_schema_costs_track_assembled_set_and_same_size_swaps(recorder_mod, monk
     schemas[1] = {"function": {"name": "mcp__new-team__lookup"}}
     assert set(r.schema_costs(2)) == {"tool_schemas.mcp.new-team", "tool_schemas.builtin"}
     assert r.schema_costs(0) == r.schema_costs(3) == {}
+
+
+def test_dashboard_worker_never_starts_extra_manual_pass(recorder_mod, monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    monkeypatch.setattr(recorder_mod, "_run_llm_if_due",
+                        lambda conn, manual: calls.append(manual))
+    conn = core.connect()
+    with core.write_txn(conn):
+        conn.execute("INSERT INTO refresh_requests(requested_at, source) VALUES (1, 'manual')")
+    conn.close()
+    args = SimpleNamespace(token_lens_cmd="refresh", queue_only=True)
+    recorder_mod._cli_handler(args)
+    recorder_mod._cli_handler(args)
+    assert calls == [True]
+
+
+def test_analysis_modes_block_automatic_calls(recorder_mod, monkeypatch):
+    def forbidden():
+        raise AssertionError("should not request a model")
+    monkeypatch.setattr(recorder_mod, "_llm_facade", forbidden)
+    for mode in ("manual", "disabled"):
+        recorder_mod._RECORDER._config = {"analysis_mode": mode}
+        assert recorder_mod._run_llm_if_due(None)["status"] == "skipped"
+    assert recorder_mod._run_llm_if_due(None, manual=True)["status"] == "skipped"

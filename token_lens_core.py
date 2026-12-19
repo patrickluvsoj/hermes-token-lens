@@ -265,6 +265,17 @@ _MIGRATIONS: Dict[int, str] = {
         error_type TEXT,
         error_message TEXT
     );
+    -- Recover explicit stage failures logged by #10. Ambiguous historical
+    -- zero-token rows stay untouched to avoid replaying a successful run.
+    INSERT OR IGNORE INTO analysis_runs(run_id,status,stage,completed_at,error_type)
+        SELECT suggestion_runs.id,'failed',CASE WHEN p.key='token-lens.suggest.error'
+            THEN 'suggest' ELSE 'evaluate' END,ts,json_extract(p.value,'$.type')
+        FROM suggestion_runs, json_each(CASE WHEN json_valid(purpose_breakdown_json)
+            THEN purpose_breakdown_json ELSE '{}' END) p
+        WHERE kind='llm' AND p.key IN ('token-lens.suggest.error','token-lens.evaluate.error')
+        AND p.type='object';
+    UPDATE suggestion_runs SET watermark=NULL
+        WHERE id IN (SELECT run_id FROM analysis_runs WHERE status='failed');
     """,
 }
 
@@ -948,6 +959,64 @@ def recorder_observed_session_count(conn: sqlite3.Connection) -> int:
     return int(row[0])
 
 
+RETRY_DELAY_S = 60
+MANUAL_DELAY_S = 3600
+RUN_LEASE_S = 1800
+
+
+def analysis_mode(cfg):
+    mode = cfg.get("analysis_mode", "automatic")
+    return mode if mode in ("automatic", "manual", "disabled") else "automatic"
+
+
+def expire_analysis(conn):
+    """Release abandoned claims while retaining accounting and attempt history."""
+    conn.execute(
+        "UPDATE analysis_runs SET status='failed', error_type='Interrupted', completed_at=? "
+        "WHERE status='running' AND run_id IN (SELECT id FROM suggestion_runs WHERE ts < ?)",
+        (time.time(), time.time() - RUN_LEASE_S),
+    )
+    conn.execute("UPDATE suggestion_runs SET watermark=NULL WHERE watermark IS NOT NULL "
+                 "AND id IN (SELECT run_id FROM analysis_runs WHERE status='failed')")
+
+
+def latest_analysis(conn, *, successful=False):
+    where = "WHERE a.status='done'" if successful else ""
+    row = conn.execute(
+        "SELECT a.run_id, a.status, a.stage, a.completed_at, a.window_sessions, "
+        "a.candidate_count, a.accepted_count, a.error_type, r.ts, r.model, "
+        "r.sessions_in_scope, r.tokens_input, r.tokens_output FROM analysis_runs a "
+        f"JOIN suggestion_runs r ON r.id=a.run_id {where} ORDER BY a.run_id DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def manual_state(conn):
+    """The POST rechecks this under the same write lock as queue insertion."""
+    request = conn.execute("SELECT * FROM refresh_requests WHERE source='manual' "
+                           "ORDER BY id DESC LIMIT 1").fetchone()
+    attempt = latest_analysis(conn)
+    if request and request["status"] in ("pending", "running"):
+        return "busy", 0
+    if attempt and attempt["status"] == "running":
+        return "busy", 0
+    now = time.time()
+    if attempt and attempt["status"] == "failed" and (
+            not request or attempt["ts"] >= request["requested_at"]):
+        wait = attempt["completed_at"] + RETRY_DELAY_S - now
+    elif request:
+        delay = RETRY_DELAY_S if request["status"] == "skipped" else MANUAL_DELAY_S
+        wait = request["requested_at"] + delay - now
+    else:
+        wait = 0
+    if wait > 0:
+        return "cooldown", int(wait) + 1
+    if attempt and attempt["status"] == "done" and (
+            attempt["sessions_in_scope"] == recorder_observed_session_count(conn)):
+        return "unchanged", 0
+    return "ready", 0
+
+
 def gate_check(
     conn: sqlite3.Connection,
     *,
@@ -965,9 +1034,18 @@ def gate_check(
     observed = recorder_observed_session_count(conn)
     if observed < min_sessions:
         return False, f"needs {min_sessions} recorded sessions — {observed}/{min_sessions} so far"
+    if kind == "llm":
+        latest = latest_analysis(conn)
+        if latest and latest["status"] == "running":
+            return False, "analysis already running"
+        if latest and latest["status"] == "failed":
+            if time.time() - latest["completed_at"] < RETRY_DELAY_S:
+                return False, "analysis retry cooldown"
+            if refresh_every and observed <= latest["sessions_in_scope"]:
+                return False, "waiting for a new session after failed analysis"
     if kind == "llm" and refresh_every:
         row = conn.execute(
-            "SELECT watermark FROM suggestion_runs WHERE kind='llm' "
+            "SELECT watermark FROM suggestion_runs WHERE kind='llm' AND watermark IS NOT NULL "
             "ORDER BY ts DESC LIMIT 1"
         ).fetchone()
         if row is not None and row["watermark"] is not None:
@@ -989,6 +1067,10 @@ def begin_suggestion_run(
     double-insert a run (plan §refresh_requests). Returns run id or None if
     the watermark already has a run of this kind.
     """
+    if kind == "llm":
+        expire_analysis(conn)
+        if conn.execute("SELECT 1 FROM analysis_runs WHERE status='running'").fetchone():
+            return None
     watermark = str(recorder_observed_session_count(conn))
     try:
         cur = conn.execute(
