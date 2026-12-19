@@ -424,11 +424,12 @@ def _run_llm_if_due(conn, *, manual: bool = False) -> Optional[Dict[str, Any]]:
         logger.warning("token-lens: LLM refresh failed (fail-open): %s", exc)
         return {"status": "skipped", "reason": f"refresh failed: {exc}"}
 
-def _run_detectors_if_due(conn) -> None:
+def _run_detectors_if_due(conn, *, manual=False) -> None:
     cfg = _RECORDER.config()
     ok, _reason = core.gate_check(
         conn, kind="detector",
         min_sessions=int(cfg.get("detector_min_sessions", 3)),
+        refresh_every=0 if manual else int(cfg.get("detector_refresh_every", 3)),
     )
     if not ok:
         return
@@ -463,7 +464,7 @@ def _drain_refresh_queue(conn) -> None:
                 min_sessions=int(cfg.get("detector_min_sessions", 3)),
             )
             if ok:
-                _run_detectors_if_due(conn)
+                _run_detectors_if_due(conn, manual=row["source"] == "manual")
             else:
                 status, reason = "skipped", gate_reason
             # LLM leg: manual requests bypass refresh_every (D5 refresh states
@@ -552,7 +553,7 @@ def _cli_handler(args) -> None:
             else int(cfg.get("detector_min_sessions", 3)),
         )
         if ok:
-            _run_detectors_if_due(conn)
+            _run_detectors_if_due(conn, manual=True)
         if core.analysis_mode(cfg) == "disabled":
             print("token-lens: AI analysis disabled")
             return

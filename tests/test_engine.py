@@ -253,3 +253,16 @@ def test_overlap_and_abandoned_run(db):
         core.expire_analysis(db)
     assert core.latest_analysis(db)["error_type"] == "Interrupted"
     assert core.manual_state(db)[0] == "cooldown"
+
+
+def test_only_success_can_retire_existing_ai_cards(db):
+    _seed_sessions(db)
+    llm = FakeLlm([({"suggestions": [_cand()]}, 30, 40),
+                   ({"scores": [{"index": 0, "total": 9}]}, 10, 10)])
+    engine.run_llm_refresh(db, llm, CFG)
+    _seed_sessions(db, 11)
+    engine.run_llm_refresh(db, FakeLlm([TimeoutError("slow")]), CFG)
+    assert len(core.current_suggestions(db)) == 1
+    _seed_sessions(db, 12)
+    engine.run_llm_refresh(db, FakeLlm([({"suggestions": []}, 20, 20)]), CFG)
+    assert not core.current_suggestions(db)

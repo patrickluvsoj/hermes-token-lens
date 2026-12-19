@@ -457,6 +457,7 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
         stage = "publish"
         with core.write_txn(conn):
             shown, hidden = _publish(conn, run_id, candidates, scores_by_index, threshold)
+            core.retire_previous_batch(conn, "llm", run_id)
             checkpoint("done", shown)
     except Exception as exc:
         name = type(exc).__name__
@@ -544,7 +545,7 @@ def _publish(conn, run_id, candidates, scores_by_index, threshold):
             kind="llm", scores=score,
         )
         if not passes:
-            # below threshold (or unevaluated): hidden unless inheritance
+            # Below threshold: hidden unless inheritance
             # already retired it (done/dismissed stay as inherited)
             row = conn.execute(
                 "SELECT status FROM suggestions WHERE id=?", (sid,)
