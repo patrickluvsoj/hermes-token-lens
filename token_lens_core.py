@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Frozen top-level category IDs (design review D14: each owns a fixed palette
 # slot in the UI; IDs never change — only mapping RULES evolve).
@@ -252,6 +252,19 @@ _MIGRATIONS: Dict[int, str] = {
         WHERE fingerprint = 'turn_cap';
     UPDATE suggestions SET fingerprint = 'behavior:tool-results'
         WHERE fingerprint = 'tool_results_weight';
+    """,
+    3: """
+    CREATE TABLE IF NOT EXISTS analysis_runs (
+        run_id INTEGER PRIMARY KEY REFERENCES suggestion_runs(id),
+        status TEXT NOT NULL CHECK(status IN ('running','done','failed')),
+        stage TEXT NOT NULL,
+        completed_at REAL,
+        window_sessions INTEGER,
+        candidate_count INTEGER DEFAULT 0,
+        accepted_count INTEGER DEFAULT 0,
+        error_type TEXT,
+        error_message TEXT
+    );
     """,
 }
 

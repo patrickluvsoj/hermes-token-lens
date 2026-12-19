@@ -191,3 +191,33 @@ def test_timeout_reaches_both_host_calls(db):
 def test_invalid_timeout_falls_back():
     for raw in (None, "slow", False, True, 0, -1, "NaN", "inf", 10**500):
         assert engine.refresh_timeout({"llm_timeout_s": raw}) == 180
+
+
+def test_failed_evaluation_preserves_same_target_and_partial_usage(db):
+    _seed_sessions(db)
+    with core.write_txn(db):
+        core.insert_suggestion(db, run_id=None, fingerprint="config:skills-index",
+                               title="Existing", evidence="old", plan_md="p", category="c",
+                               est_savings_pct=5)
+    for i, response in enumerate([TimeoutError("slow"), (None, 1, 2),
+                                  ({"scores": []}, 1, 2),
+                                  ({"scores": [{"index": 0, "total": 11}]}, 1, 2)]):
+        _seed_sessions(db, 10 + i)
+        llm = FakeLlm([({"suggestions": [_cand()]}, 123, 45), response])
+        result = engine.run_llm_refresh(db, llm, CFG)
+        assert result["status"] == "skipped"
+        row = db.execute("SELECT * FROM analysis_runs ORDER BY run_id DESC").fetchone()
+        assert (row["stage"], row["status"], row["candidate_count"]) == ("evaluate", "failed", 1)
+        assert result["tokens"] >= 168
+        assert [r["title"] for r in db.execute("SELECT title FROM suggestions")] == ["Existing"]
+
+
+def test_publish_rolls_back_all_cards_on_error(db):
+    _seed_sessions(db)
+    db.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON suggestions WHEN NEW.title='Second'
+                  BEGIN SELECT RAISE(ABORT, 'simulated'); END""")
+    llm = FakeLlm([({"suggestions": [_cand(), _cand("Second", "other")]}, 30, 40),
+                   ({"scores": [{"index": i, "total": 8} for i in range(2)]}, 10, 20)])
+    assert engine.run_llm_refresh(db, llm, CFG)["status"] == "skipped"
+    assert not db.execute("SELECT * FROM suggestions").fetchall()
+    assert db.execute("SELECT stage FROM analysis_runs").fetchone()[0] == "publish"
