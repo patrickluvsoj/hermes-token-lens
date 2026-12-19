@@ -46,10 +46,6 @@
     recorderBanner: "Token Lens isn't recording — restart your gateway/CLI session (hooks load at process start).",
     breakerBanner: "Recording paused after repeated errors — see /health.",
     gatePreData: (n, min) => `Findings appear after ${min} recorded sessions — ${n}/${min} so far.`,
-    gateSplit: (n, min) => n >= min
-      ? "Deterministic findings below · AI-evaluated suggestions active"
-      : `Deterministic findings below · AI-evaluated suggestions unlock at ${min} sessions (${n}/${min})`,
-    refreshQueued: "refresh queued — runs at next session activity",
     copied: "Copied ✓",
     copyPlan: "Copy plan",
     dismiss: "Dismiss",
@@ -124,6 +120,14 @@
   .tl-badge.est{color:var(--tl-warn);border-style:dashed;}
   .tl-banner{border:1px solid var(--tl-warn);border-radius:var(--radius,8px);
     padding:10px 14px;margin:10px 0;font-size:13px;}
+  .tl-analysis{border-bottom:1px solid var(--tl-border);padding:12px 0;margin-bottom:18px;font-size:13px;}
+  .tl-analysis-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;}
+  .tl-analysis .tl-h{margin-bottom:4px;font-size:15px;}
+  .tl-analysis .tl-btn:disabled{cursor:default;color:var(--tl-muted);}
+  .tl-analysis summary{cursor:pointer;color:var(--tl-muted);margin-top:8px;font-size:12px;width:fit-content;}
+  .tl-analysis dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:12px 0 2px;}
+  .tl-analysis dt{color:var(--tl-muted);font-size:12px;}
+  .tl-analysis dd{margin:3px 0;overflow-wrap:anywhere;}
   .tl-work{display:grid;grid-template-columns:11fr 9fr;gap:28px;margin-top:8px;}
   .tl-savings{font-family:var(--tl-mono);font-size:34px;font-weight:700;color:var(--tl-accent);line-height:1.1;}
   .tl-sugg-title{font-size:16px;font-weight:600;margin:2px 0 6px;}
@@ -418,20 +422,157 @@
   }
 
   // -- main tab -----------------------------------------------------------------------
+  // Refreshes outlive a tab. SQLite owns progress, eligibility and retry timing.
+  function useSuggestions() {
+    const [state, setState] = useState({ loading: true });
+    const [sending, setSending] = useState(false);
+    const [sendError, setSendError] = useState(false);
+    const sequence = useRef(0);
+    const reload = useCallback(async () => {
+      const ticket = ++sequence.current;
+      try {
+        const data = await fetchJSON(API + "/suggestions");
+        if (ticket === sequence.current) setState({ data });
+      } catch (error) {
+        if (ticket === sequence.current) setState(old => ({ data: old.data, error }));
+      }
+    }, []);
+    useEffect(() => {
+      reload();
+      const onFocus = () => { if (!document.hidden) reload(); };
+      document.addEventListener("visibilitychange", onFocus);
+      return () => {
+        sequence.current++;
+        document.removeEventListener("visibilitychange", onFocus);
+      };
+    }, [reload]);
+    useEffect(() => {
+      if (!state.data) return;
+      const a = state.data.analysis || {};
+      const delay = state.error ? 10000 : a.manual === "busy" ? 3000
+        : a.retry_after_s ? Math.min(a.retry_after_s, 60) * 1000 : 60000;
+      const timer = setTimeout(reload, delay);
+      return () => clearTimeout(timer);
+    }, [state, reload]);
+    const submit = async () => {
+      if (sending) return;
+      setSending(true);
+      setSendError(false);
+      try {
+        await fetchJSON(API + "/suggestions/refresh", { method: "POST" });
+      } catch (error) {
+        // Another tab may already have claimed this request.
+        if (!/429|409/.test(String(error))) setSendError(true);
+      } finally {
+        await reload();
+        setSending(false);
+      }
+    };
+    return [state, reload, { sending, submit, sendError, check: () => { setSendError(false); reload(); } }];
+  }
+
+  function analysisSummary(data) {
+    const gates = data.gates;
+    const count = gates.observed_sessions;
+    const a = data.analysis;
+    const run = a.latest;
+    const request = data.refresh;
+    const disabled = a.mode === "disabled";
+    const needed = gates.llm.min_sessions - count;
+    const findings = data.suggestions.length > 0;
+    if (run && run.status === "running") {
+      return run.stage === "evaluate"
+        ? "Checking evidence, savings and risks…"
+        : "Looking for savings… You can keep using Hermes.";
+    }
+    if (request && request.status === "pending") return "Queued. Hermes will pick this up at the next session if needed.";
+    if (request && request.status === "running") return "Checking recent usage…";
+    if (!gates.detector.open && (disabled || needed > 0)) {
+      return S.gatePreData(count, gates.detector.min_sessions);
+    }
+    if (disabled) return "Local checks only. AI analysis is off.";
+    if (needed > 0) return "AI analysis unlocks after " + needed + " more recorded session" + (needed === 1 ? "." : "s.");
+    if (request && request.status === "skipped" && (!run || request.requested_at > run.ts)) {
+      return /no LLM configured/.test(request.reason)
+        ? "Set up a model in Hermes to use AI analysis."
+        : "Hermes skipped the last request. Check the analysis details.";
+    }
+    if (!run) return "Ready to analyze the last 7 days of recorded usage.";
+    if (run.status === "failed") {
+      const step = run.stage === "evaluate" ? "Recommendation review" : "AI analysis";
+      const cause = /timeout/i.test(run.error_type) ? " timed out."
+        : /auth|permission/i.test(run.error_type) ? " couldn’t connect. Check your model credentials."
+        : run.error_type === "Interrupted" ? " was interrupted." : " couldn’t finish.";
+      return step + cause + (findings ? " Existing recommendations are still available." : "");
+    }
+    if (!run.candidate_count) return "Analysis complete. No additional savings identified.";
+    if (!run.accepted_count) return "Analysis complete. No additional recommendations met the quality criteria.";
+    return "Analysis complete. " + run.accepted_count + " of " + run.candidate_count + " passed review.";
+  }
+
+  function AnalysisStatus({ data, controls, error }) {
+    const a = data.analysis;
+    if (!a) return h("p", { className: "tl-muted" }, "Restart the dashboard to load analysis status.");
+    const run = a.latest;
+    const success = a.last_success;
+    const active = controls.sending || a.manual === "busy";
+    const failed = run && run.status === "failed";
+    const eligible = a.mode !== "disabled" && data.gates.observed_sessions >= data.gates.llm.min_sessions;
+    const wait = a.retry_after_s;
+    const delay = wait > 60 ? Math.ceil(wait / 60) + " min" : wait + "s";
+    const label = active ? (data.refresh?.status === "pending" ? "Queued…" : "Analyzing…") : a.manual === "unchanged" ? "Up to date"
+      : wait ? (failed ? "Retry in " : "Refresh in ") + delay
+      : failed ? "Retry analysis" : "Refresh suggestions";
+    const detail = (term, value) => h("div", null, h("dt", null, term), h("dd", null, value));
+    const timeLabel = ts => new Date(ts * 1000).toLocaleString();
+    return h("section", { className: "tl-analysis", "aria-label": "Recommendation analysis" },
+      h("div", { className: "tl-analysis-line" },
+        h("div", null, h("h3", { className: "tl-h" }, "Recommendations"),
+          h("div", { role: "status", className: "tl-muted" },
+            controls.sending ? "Requesting analysis…" : analysisSummary(data))),
+        eligible && h("button", { className: "tl-btn", disabled: active || a.manual !== "ready" || !!error,
+          onClick: controls.submit }, label)),
+      (error || (controls.sendError && !active && a.manual === "ready")) &&
+        h("div", { role: "alert" }, error ? "Couldn’t update status. " : "Couldn’t confirm the request. ",
+          h("button", { className: "tl-btn quiet", onClick: controls.check }, "Check status")),
+      h("details", null,
+        h("summary", null, "Analysis details"),
+        h("dl", null,
+          detail("Last successful AI analysis", success ? timeLabel(success.completed_at) : "No recorded success"),
+          detail("Next automatic analysis", a.mode !== "automatic" ? "Off" : active ? "In progress"
+            : a.next_in ? "After " + a.next_in + " more recorded session" + (a.next_in === 1 ? "" : "s")
+            : "Next eligible session"),
+          run && detail("Latest attempt", timeLabel(run.ts)),
+          run && detail("Sessions in 7-day window", run.window_sessions ?? "Unknown"),
+          run && detail("Model", run.model || "Unavailable"),
+          run && detail("Reported usage", failed && !run.tokens_input && !run.tokens_output
+            ? "Unavailable" : fmtInt(run.tokens_input + run.tokens_output) + " tokens" + (failed ? " (partial)" : "")),
+          run && run.status === "done" && detail("Passed review", run.accepted_count + " of " + run.candidate_count),
+          failed && detail("Failure", run.stage + " · " + run.error_type))));
+  }
+
   function TokenLensPage() {
     injectCss();
     const [window_, setWindow] = useState("7d");
     const [drill, setDrill] = useState(null);
     const [summarySt, reloadSummary] = useEndpoint("/summary?window=" + window_, [window_]);
-    const [suggSt, reloadSugg] = useEndpoint("/suggestions", []);
+    const [suggSt, reloadSugg, controls] = useSuggestions();
     const [catSt, reloadCats] = useEndpoint("/categories?window=" + window_, [window_]);
     const [tsSt, reloadTs] = useEndpoint(
       "/timeseries?window=" + (window_ === "session" ? "24h" : window_), [window_]);
     const [modelsSt, reloadModels] = useEndpoint("/by-model?window=" + window_, [window_]);
     const [healthSt] = useEndpoint("/health", []);
-    const [metaSt] = useEndpoint("/meta", []);
+    const [metaSt, reloadMeta] = useEndpoint("/meta", []);
     const [expandedRow, setExpandedRow] = useState(null);
-    const [refreshMsg, setRefreshMsg] = useState(null);
+    const latest = suggSt.data?.analysis?.latest;
+    const previous = useRef(undefined);
+    useEffect(() => {
+      if (latest && latest.status !== "running" && previous.current !== undefined &&
+          (previous.current?.run_id !== latest.run_id || previous.current?.status === "running")) {
+        reloadMeta();
+      }
+      previous.current = latest;
+    }, [latest, reloadMeta]);
 
     const reloadAll = () => { reloadSummary(); reloadSugg(); reloadCats(); reloadTs(); reloadModels(); };
 
@@ -441,7 +582,7 @@
       return h("div", { className: "tl-root" },
         h("div", { className: "tl-banner", role: "alert" },
           "Token Lens database was written by a NEWER plugin version. ",
-          "Upgrade the plugin (git pull + restart) or remove ~/.hermes/token_lens.db."));
+          "Upgrade the plugin and restart the dashboard and gateway."));
     }
 
     const health = healthSt.data || {};
@@ -449,16 +590,9 @@
     const firstRun = summary && !summary.has_any_data;
 
     const sugg = suggSt.data;
-    const gates = (sugg && sugg.gates) || {};
     const top = sugg && sugg.suggestions && sugg.suggestions[0];
     const rest = (sugg && sugg.suggestions || []).slice(1);
     const highlightCat = top ? topLevelOf(top.category) : null;
-
-    const manualRefresh = () => {
-      fetchJSON(API + "/suggestions/refresh", { method: "POST" })
-        .then((r) => setRefreshMsg(r.message || S.refreshQueued))
-        .catch((e) => setRefreshMsg(String(e.message || e).replace(/^\d+:\s*/, "")));
-    };
 
     return h("div", { className: "tl-root" },
       h("h2", { style: { fontSize: 17, margin: "10px 0 2px" } }, S.tabTitle),
@@ -473,9 +607,10 @@
         : [
           // ── 1st viewport: composed work surface (D3) ──────────────────
           h("div", { key: "work" },
+            sugg && h(AnalysisStatus, { data: sugg, controls, error: suggSt.error }),
             suggSt.loading
               ? h("div", { className: "tl-work" }, h(Skeleton, { hgt: 120 }), h(Skeleton, { hgt: 120 }))
-              : suggSt.error
+              : !sugg && suggSt.error
                 ? h("div", { className: "tl-muted" }, S.suggUnavailable, " ", h(ErrorRetry, { onRetry: reloadSugg }))
                 : top
                   ? h("div", { className: "tl-work" },
@@ -492,11 +627,6 @@
                               childrenMap: catSt.data.children,
                             })))
                   : h("div", null,
-                      // gated states (D9 split copy)
-                      h("div", { className: "tl-muted", style: { margin: "8px 0" } },
-                        gates.detector && !gates.detector.open
-                          ? S.gatePreData(gates.observed_sessions || 0, gates.detector.min_sessions || 3)
-                          : S.gateSplit(gates.observed_sessions || 0, (gates.llm || {}).min_sessions || 10)),
                       h("div", { className: "tl-h" }, S.wasteMapHeading, " ",
                         h("span", { className: "tl-badge exact" }, S.calibBadge)),
                       catSt.data && h(WasteMap, {
@@ -504,10 +634,6 @@
                         total: catSt.data.total || 1,
                         childrenMap: catSt.data.children,
                       })),
-            // collapsed siblings + gate header when a top suggestion exists
-            top && gates.llm && !gates.llm.open &&
-              h("div", { className: "tl-muted", style: { fontSize: 12, marginTop: 10 } },
-                S.gateSplit(gates.observed_sessions || 0, gates.llm.min_sessions || 10)),
             rest.length > 0 && h("div", { className: "tl-rows" },
               rest.map((sg) => h(CollapsedRow, {
                 key: sg.id, sugg: sg,
@@ -515,16 +641,7 @@
                 onToggle: () => setExpandedRow(expandedRow === sg.id ? null : sg.id),
                 onAction: reloadSugg,
               }))),
-            sugg && h(ActedOnStrip, { acted: sugg.acted_on }),
-            // refresh status line (D5)
-            sugg && h("div", { className: "tl-muted", style: { fontSize: 11, marginTop: 8 } },
-              h("button", { className: "tl-btn quiet", onClick: manualRefresh, style: { fontSize: 11 } },
-                "Refresh suggestions"),
-              refreshMsg ? " · " + refreshMsg
-                : sugg.refresh && sugg.refresh.status === "running" ? " · refresh running…"
-                : sugg.refresh && sugg.refresh.status === "skipped" && sugg.refresh.reason
-                  ? " · last refresh skipped: " + sugg.refresh.reason : "",
-              sugg.hidden_count > 0 ? ` · ${sugg.hidden_count} below quality bar` : "")),
+            sugg && h(ActedOnStrip, { acted: sugg.acted_on })),
 
           // ── pills BELOW suggestions (D4) ───────────────────────────────
           h("div", { key: "pills", className: "tl-pills", role: "tablist", "aria-label": "Analytics window" },

@@ -47,7 +47,7 @@ Open the dashboard → **Token Lens** tab. With zero data you'll get a first-run
 | `score_threshold` | 6 | evaluator gate (0–10) |
 | `evolve_rules` | true | allow category mapping-rule evolution (logged to EVOLUTION.md) |
 | `backfill_window_days` | 30 | historical import window |
-| `meta_budget_tokens` | 50000 | hard cap per suggestion refresh |
+| `meta_budget_tokens` | 50000 | skip evaluation if generation already exceeded this many tokens |
 | `recorder_enabled` | true | master switch for the hook recorder |
 | `retention_days` | 90 | per-call row retention (rollups kept forever) |
 
@@ -77,3 +77,7 @@ New recordings count cache reads and writes once. Older stored calls lack the or
 The dashboard queues work for Hermes. If the worker cannot start, the next session can pick up the request. Manual analysis bypasses the automatic session interval but still requires enough recorded sessions. A failed analysis can be retried on the same data after one minute. A successful manual refresh has a one-hour cooldown and needs new data. Automatic analysis waits for a new session after failure. Completed recommendations stay available during analysis.
 
 After upgrading, restart both Hermes and the dashboard together. Schema v4 adds analysis status and retirement history and preserves the existing suggestion history. Older plugin versions will refuse to open the upgraded database.
+
+In **Recommendations**, the status line follows generation and review. Open **Analysis details** for the last successful run, the latest attempt, its reported token use and the next automatic check. Interrupted calls can have unreported usage. The 7-day input excludes imported history. Reviewing a suggestion and marking it done are separate actions.
+
+To run the dashboard smoke test, make Playwright, React 18 and React DOM 18 available to Node, install Chromium through Playwright or set `CHROMIUM_PATH`, then run `node e2e/analysis.cjs`. The test uses a simulated dashboard SDK.
