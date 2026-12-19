@@ -211,3 +211,17 @@ def test_observed_parent_category_matches_children(db):
         _rollup(db, f"post{i}", done_at + 100 + i, 900)
     result = core.observed_delta(db, category="tool_schemas.mcp", done_at=done_at)
     assert result["state"] == "measured"  # parent prefix matched the child key
+
+
+def test_expiry_preserves_acted_on_entries_and_dedupes_sources(db):
+    local = _insert(db, fp="one")
+    llm = _insert(db, fp="one", kind="llm")
+    acted = _insert(db, fp="two")
+    with core.write_txn(db):
+        core.set_suggestion_status(db, acted, "done")
+        db.execute("UPDATE suggestions SET status='hidden' WHERE id=?", (llm,))
+    assert {r["id"] for r in core.current_suggestions(db)} == {local, acted}
+    with core.write_txn(db):
+        db.execute("UPDATE suggestions SET created_at=created_at-15*86400")
+    assert [r["id"] for r in core.current_suggestions(db)] == [acted]
+    assert len(core.current_suggestions(db, 0)) == 2

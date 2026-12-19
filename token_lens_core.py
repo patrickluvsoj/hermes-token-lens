@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Frozen top-level category IDs (design review D14: each owns a fixed palette
 # slot in the UI; IDs never change — only mapping RULES evolve).
@@ -276,6 +276,14 @@ _MIGRATIONS: Dict[int, str] = {
         AND p.type='object';
     UPDATE suggestion_runs SET watermark=NULL
         WHERE id IN (SELECT run_id FROM analysis_runs WHERE status='failed');
+    """,
+    4: """
+    CREATE TABLE IF NOT EXISTS retired_suggestions (
+        suggestion_id INTEGER PRIMARY KEY REFERENCES suggestions(id),
+        reason TEXT NOT NULL,
+        retired_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_suggestions_batch ON suggestions(kind,run_id,status);
     """,
 }
 
@@ -918,6 +926,42 @@ def insert_suggestion(
     return int(cur.lastrowid)
 
 
+def retire_previous_batch(conn, kind, run_id):
+    """Only a completed source can replace its own prior findings.
+
+    Keep old IDs and score history available to concurrent user actions.
+    A rejected AI proposal cannot displace a detector for the same target.
+    """
+    conn.execute("""
+        INSERT OR IGNORE INTO retired_suggestions(suggestion_id, reason, retired_at)
+        SELECT s.id, CASE WHEN EXISTS (
+              SELECT 1 FROM suggestions n WHERE n.run_id=? AND n.fingerprint=s.fingerprint
+        ) THEN 'superseded' ELSE 'absent' END, ?
+        FROM suggestions s WHERE s.kind=? AND s.run_id IS NOT ?
+          AND s.status IN ('shown','hidden')
+          AND NOT EXISTS (SELECT 1 FROM retired_suggestions r WHERE r.suggestion_id=s.id)
+        """, (run_id, time.time(), kind, run_id))
+    conn.execute("UPDATE suggestions SET status='hidden' WHERE status='shown' AND kind=? "
+                 "AND id IN (SELECT suggestion_id FROM retired_suggestions)", (kind,))
+
+
+def current_suggestions(conn, stale_days=14):
+    """Deduplicate active targets across sources. Keep user actions indefinitely."""
+    cutoff = time.time() - stale_days * 86400 if stale_days > 0 else 0
+    return conn.execute("""
+        WITH ranked AS (
+            SELECT s.id, ROW_NUMBER() OVER (
+                PARTITION BY s.fingerprint ORDER BY (s.status='hidden'), s.created_at DESC, s.id DESC
+            ) AS position
+            FROM suggestions s LEFT JOIN retired_suggestions r ON s.id=r.suggestion_id
+            WHERE r.suggestion_id IS NULL
+              AND (s.status IN ('done','dismissed') OR s.created_at >= ?)
+        )
+        SELECT s.* FROM suggestions s JOIN ranked ON s.id=ranked.id
+        WHERE ranked.position=1 ORDER BY s.est_savings_pct DESC, s.id DESC
+    """, (cutoff,)).fetchall()
+
+
 def set_suggestion_status(
     conn: sqlite3.Connection, suggestion_id: int, status: str
 ) -> bool:
@@ -1055,6 +1099,11 @@ def gate_check(
                     f"refreshes every {refresh_every} new sessions — "
                     f"{observed - last}/{refresh_every} since last run"
                 )
+    if kind == "detector" and refresh_every:
+        last = conn.execute("SELECT sessions_in_scope FROM suggestion_runs WHERE kind='detector' "
+                            "ORDER BY id DESC LIMIT 1").fetchone()
+        if last and observed - last[0] < refresh_every:
+            return False, "waiting for new sessions before the next detector run"
     return True, ""
 
 
