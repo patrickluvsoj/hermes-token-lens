@@ -16,11 +16,8 @@ Invariants (plan Constraint 8 — recorder fails open, ALWAYS):
     always on on_session_finalize. Rollups run on a background daemon thread,
     never inline in a hook.
 
-Tool-schema costing (plan Constraint 9): per-schema token costs are computed
-in-process from the live tool registry (tools.registry) — the sanitized hook
-payload's tools array is used for NOTHING. Costs are honest best-effort,
-cross-checked against the hook's tool_count, cached per request_hash; the
-per-call calibration absorbs residual error into billed-total truth.
+Tool-schema costs are estimated from the host's assembled definitions when
+their count matches the hook. Never read the sanitized tools array.
 """
 from __future__ import annotations
 
@@ -58,8 +55,6 @@ class _Recorder:
         self._error_streak = 0
         self._breaker_tripped = False
         self._logged_failure = False
-        self._schema_costs: Optional[Dict[str, int]] = None
-        self._schema_costs_tool_count = -1
         self._config: Optional[Dict[str, Any]] = None
 
     # -- config ---------------------------------------------------------------
@@ -147,35 +142,31 @@ class _Recorder:
     # -- schema costing (Constraint 9) ------------------------------------------
 
     def schema_costs(self, tool_count: int) -> Dict[str, int]:
-        """Best-effort per-category schema costs from the live registry.
+        """Estimate the assembled set, including any search bridge exactly once.
 
-        Recomputed when the registered tool count changes (registry change);
-        otherwise served from cache. Never reads hook payloads.
+        Hermes caches assembly. The hook count alone cannot identify a toolset.
+        Leave the split unknown if the profile clearly differs from this call.
         """
-        if self._schema_costs is not None and self._schema_costs_tool_count == tool_count:
-            return self._schema_costs
-        costs: Dict[str, int] = {}
+        if tool_count <= 0:
+            return {}
         try:
-            from tools.registry import registry  # type: ignore
-            rules = core.DEFAULT_RULES
-            tools = getattr(registry, "all", None)
-            entries = tools() if callable(tools) else getattr(registry, "_tools", {})
-            items = entries.items() if isinstance(entries, dict) else []
-            for name, entry in items:
-                schema = getattr(entry, "schema", None)
-                if schema is None and isinstance(entry, dict):
-                    schema = entry.get("schema")
-                if schema is None:
-                    continue
-                tok = core.estimate_tokens(json.dumps(schema, default=str))
-                server = core.mcp_server_for_tool(str(name), rules)
+            try:
+                from tools.schemas import get_tool_definitions
+            except ImportError:  # older Hermes
+                from model_tools import get_tool_definitions
+            definitions = get_tool_definitions(quiet_mode=True)
+            if len(definitions) != tool_count:
+                return {}
+            costs: Dict[str, int] = {}
+            for schema in definitions:
+                name = (schema.get("function") or schema).get("name", "")
+                server = core.mcp_server_for_tool(name, core.DEFAULT_RULES)
                 key = f"tool_schemas.mcp.{server}" if server else "tool_schemas.builtin"
-                costs[key] = costs.get(key, 0) + tok
+                costs[key] = costs.get(key, 0) + core.estimate_tokens(json.dumps(schema, default=str))
+            return costs
         except Exception:
-            costs = {}
-        self._schema_costs = costs
-        self._schema_costs_tool_count = tool_count
-        return costs
+            logger.debug("token-lens: assembled schemas unavailable", exc_info=True)
+            return {}
 
     # -- buffering --------------------------------------------------------------
 
