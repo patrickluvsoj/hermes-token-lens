@@ -39,6 +39,7 @@ Open the dashboard → **Token Lens** tab. With zero data you'll get a first-run
 | `min_sessions` | 10 | sessions before AI suggestions unlock |
 | `detector_min_sessions` | 3 | sessions before deterministic findings show |
 | `refresh_every` | 5 | new sessions between suggestion refreshes |
+| `llm_timeout_s` | 180 | positive seconds per AI call (generation and evaluation each get this timeout) |
 | `max_suggestions_shown` | 5 | display cap |
 | `score_threshold` | 6 | evaluator gate (0–10) |
 | `evolve_rules` | true | allow category mapping-rule evolution (logged to EVOLUTION.md) |

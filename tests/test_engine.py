@@ -177,3 +177,17 @@ def test_inputs_never_contain_transcripts(db):
     assert "messages" not in blob and "content" not in blob
     assert inputs["week_total_tokens"] > 0
     assert "config_snapshot" in inputs
+
+
+def test_timeout_reaches_both_host_calls(db):
+    for index, (settings, expected) in enumerate([({}, 180), ({"llm_timeout_s": "91.5"}, 91.5)]):
+        _seed_sessions(db, 10 + index)
+        llm = FakeLlm([({"suggestions": [_cand()]}, 50, 40),
+                       ({"scores": [{"index": 0, "total": 8}]}, 50, 20)])
+        assert engine.run_llm_refresh(db, llm, settings)["status"] == "done"
+        assert [call["timeout"] for call in llm.calls] == [expected, expected]
+
+
+def test_invalid_timeout_falls_back():
+    for raw in (None, "slow", False, True, 0, -1, "NaN", "inf", 10**500):
+        assert engine.refresh_timeout({"llm_timeout_s": raw}) == 180
