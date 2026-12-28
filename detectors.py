@@ -235,20 +235,19 @@ def run_detectors(conn) -> int:
     UNIQUE(kind, watermark) makes this idempotent per session count — a
     double-claimed refresh cannot double-insert (plan §refresh_requests).
     """
-    agg = _window_aggregates(conn)
-    if agg is None:
-        return 0
     with core.write_txn(conn):
+        agg = _window_aggregates(conn)
+        if agg is None:
+            return 0
         run_id = core.begin_suggestion_run(conn, kind="detector")
-    if run_id is None:
-        return 0  # this watermark already ran
-    inserted = 0
-    for cand in _candidates(agg):
-        plan_md = "\n".join(
-            f"{i + 1}. {step}" for i, step in enumerate(cand["plan"])
-        )
-        evidence = cand["evidence"] + "\nCapability risk: " + cand["risk_note"]
-        with core.write_txn(conn):
+        if run_id is None:
+            return 0  # this watermark already ran
+        inserted = 0
+        for cand in _candidates(agg):
+            plan_md = "\n".join(
+                f"{i + 1}. {step}" for i, step in enumerate(cand["plan"])
+            )
+            evidence = cand["evidence"] + "\nCapability risk: " + cand["risk_note"]
             core.insert_suggestion(
                 conn,
                 run_id=run_id,
@@ -261,8 +260,8 @@ def run_detectors(conn) -> int:
                 risk=cand["risk"],
                 kind="detector",
             )
-        inserted += 1
-    with core.write_txn(conn):
+            inserted += 1
+        core.retire_previous_batch(conn, "detector", run_id)
         conn.execute(
             "UPDATE suggestion_runs SET purpose_breakdown_json=? WHERE id=?",
             (json.dumps({"detector_candidates": inserted}), run_id),

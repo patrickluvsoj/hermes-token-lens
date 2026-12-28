@@ -38,6 +38,8 @@ Open the dashboard → **Token Lens** tab. With zero data you'll get a first-run
 |-----|---------|---------|
 | `min_sessions` | 10 | sessions before AI suggestions unlock |
 | `detector_min_sessions` | 3 | sessions before deterministic findings show |
+| `detector_refresh_every` | 3 | new recorded sessions between local checks |
+| `stale_after_days` | 14 | hide unconfirmed findings after this many days (0 disables expiry) |
 | `refresh_every` | 5 | new sessions between suggestion refreshes |
 | `llm_timeout_s` | 180 | positive seconds per AI call (generation and evaluation each get this timeout) |
 | `analysis_mode` | automatic | `automatic`, `manual` (on demand only), or `disabled` (local findings only) |
@@ -74,4 +76,4 @@ New recordings count cache reads and writes once. Older stored calls lack the or
 
 The dashboard queues work for Hermes. If the worker cannot start, the next session can pick up the request. Manual analysis bypasses the automatic session interval but still requires enough recorded sessions. A failed analysis can be retried on the same data after one minute. A successful manual refresh has a one-hour cooldown and needs new data. Automatic analysis waits for a new session after failure. Completed recommendations stay available during analysis.
 
-After upgrading, restart both Hermes and the dashboard together. Schema v3 adds analysis status and preserves the existing suggestion history. Older plugin versions will refuse to open the upgraded database.
+After upgrading, restart both Hermes and the dashboard together. Schema v4 adds analysis status and retirement history and preserves the existing suggestion history. Older plugin versions will refuse to open the upgraded database.

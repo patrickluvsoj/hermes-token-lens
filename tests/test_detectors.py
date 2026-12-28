@@ -123,3 +123,17 @@ def test_regenerated_finding_inherits_dismissal(db):
     newest = _suggestions(db)[-1]
     assert newest["fingerprint"] == row["fingerprint"]
     assert newest["status"] == "dismissed"  # same evidence scale: stays dismissed
+
+
+def test_completed_detector_batch_replaces_only_detector_cards(db):
+    _seed_rollup(db, "s1", {"tool_results": 800, "history.user": 10})
+    detectors.run_detectors(db)
+    with core.write_txn(db):
+        core.insert_suggestion(db, run_id=None, fingerprint="other", title="AI finding",
+                               evidence="e", plan_md="p", category="c",
+                               est_savings_pct=1, kind="llm")
+    assert not core.gate_check(db, kind="detector", min_sessions=1, refresh_every=3)[0]
+    _seed_rollup(db, "s2", {"history.user": 10000})
+    detectors.run_detectors(db)
+    assert [r["title"] for r in core.current_suggestions(db)] == ["AI finding"]
+    assert db.execute("SELECT reason FROM retired_suggestions").fetchone()[0] == "absent"

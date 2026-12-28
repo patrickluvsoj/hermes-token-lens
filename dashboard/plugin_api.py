@@ -376,18 +376,10 @@ def suggestions() -> Dict[str, Any]:
                 core.reclaim_stuck_refreshes(conn)
         # One snapshot for cards, gates and both refresh state machines.
         conn.execute("BEGIN")
-        # latest row per fingerprint
-        rows = conn.execute(
-            """
-            SELECT s.* FROM suggestions s
-            JOIN (SELECT fingerprint, MAX(created_at) AS mc
-                  FROM suggestions GROUP BY fingerprint) latest
-              ON s.fingerprint = latest.fingerprint AND s.created_at = latest.mc
-            ORDER BY s.est_savings_pct DESC
-            """
-        ).fetchall()
+        rows = core.current_suggestions(conn, int(cfg.get("stale_after_days", 14)))
         shown = [dict(r) for r in rows if r["status"] == "shown"]
-        hidden_count = sum(1 for r in rows if r["status"] == "hidden")
+        hidden_count = sum(1 for r in rows if r["status"] == "hidden"
+                           and r["scores_json"] not in (None, "", "{}"))
         acted: List[Dict[str, Any]] = []
         for r in rows:
             if r["status"] != "done":
