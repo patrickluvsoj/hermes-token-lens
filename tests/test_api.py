@@ -277,3 +277,43 @@ def test_by_model_prefers_recorder_rows(client):
     body = c.get("/api/plugins/token-lens/by-model?window=7d").json()
     assert body["estimated"] is False
     assert body["models"][0]["model"] == "claude"
+
+
+def test_background_review_returns_published_cards_and_retry_state(client):
+    import engine
+    from types import SimpleNamespace
+
+    c, _, t = client
+    url = "/api/plugins/token-lens/suggestions"
+    sid = _seed_suggestion(t)
+    for i in range(10):
+        _seed_session(t, f"review-{i}")
+    conn = core.connect(t / "token_lens.db")
+    stages = []
+
+    class Host:
+        def complete_structured(self, **kwargs):
+            snapshot = c.get(url).json()
+            stages.append(snapshot["analysis"]["latest"]["stage"])
+            assert snapshot["suggestions"][0]["id"] == sid
+            assert c.post(url + "/refresh").status_code == 429
+            if kwargs["purpose"] == "token-lens.evaluate":
+                raise TimeoutError("slow")
+            return SimpleNamespace(model="test-model", usage=SimpleNamespace(input_tokens=70, output_tokens=30),
+                                   parsed={"suggestions": [{"title": "Review server", "target": "mcp_disable:x",
+                                           "category": "tool_schemas.mcp", "evidence": "Unused", "risk": "low",
+                                           "plan_steps": ["Check"], "est_savings_pct": 3}]})
+
+    engine.run_llm_refresh(conn, Host(), {})
+    assert stages == ["suggest", "evaluate"]
+    snapshot = c.get(url).json()
+    assert snapshot["analysis"]["latest"]["error_type"] == "TimeoutError"
+    assert snapshot["analysis"]["latest"]["tokens_input"] == 70
+    assert snapshot["analysis"]["manual"] == "cooldown"
+    assert snapshot["suggestions"][0]["id"] == sid
+    assert snapshot["hidden_count"] == 0
+    with core.write_txn(conn):
+        conn.execute("UPDATE analysis_runs SET completed_at=completed_at-61")
+    assert c.post(url + "/refresh").status_code == 200
+    assert c.post(url + "/refresh").status_code == 429
+    conn.close()
