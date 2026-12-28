@@ -1,5 +1,5 @@
 """Recorder: pre→post pairing, retry re-fire upsert, buffered flush,
-incomplete exclusion, schema-cost caching."""
+incomplete exclusion, schema attribution."""
 import importlib.util
 import time
 from pathlib import Path
@@ -139,11 +139,15 @@ def test_finalize_flushes_and_rolls_up(recorder_mod, tmp_path):
     db.close()
 
 
-def test_schema_costs_cached_until_tool_count_changes(recorder_mod):
-    m = recorder_mod
-    r = m._RECORDER
-    r._schema_costs = {"tool_schemas.builtin": 123}
-    r._schema_costs_tool_count = 5
-    assert r.schema_costs(5) == {"tool_schemas.builtin": 123}  # cache hit
-    # different count -> recompute (registry unavailable in tests -> {})
-    assert r.schema_costs(6) == {}
+def test_schema_costs_track_assembled_set_and_same_size_swaps(recorder_mod, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    schemas = [{"function": {"name": "tool_search"}}, {"function": {"name": "mcp__my_team__lookup"}}]
+    module = SimpleNamespace(get_tool_definitions=lambda quiet_mode: schemas)
+    monkeypatch.setitem(sys.modules, "tools.schemas", module)
+    r = recorder_mod._RECORDER
+    assert set(r.schema_costs(2)) == {"tool_schemas.mcp.my_team", "tool_schemas.builtin"}
+    schemas[1] = {"function": {"name": "mcp__new-team__lookup"}}
+    assert set(r.schema_costs(2)) == {"tool_schemas.mcp.new-team", "tool_schemas.builtin"}
+    assert r.schema_costs(0) == r.schema_costs(3) == {}

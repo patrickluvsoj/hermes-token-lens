@@ -71,3 +71,23 @@ def test_drift_metric_recorded_in_scale_column(db):
         )
     row = db.execute("SELECT calib_scale FROM api_calls WHERE api_request_id='t1:api:3'").fetchone()
     assert abs(row["calib_scale"] - 0.85) < 1e-9
+
+
+def test_canonical_prompt_counts_cache_once(db):
+    for i, (usage, expected) in enumerate([
+        ({"input_tokens": 0, "prompt_tokens": 90}, 0),
+        ({"input_tokens": 10, "prompt_tokens": 100}, 10),
+        ({"prompt_tokens": 100}, 10),
+        ({"input_tokens": 10}, 10),
+    ]):
+        rid = f"cache-{i}"
+        with core.write_txn(db):
+            core.upsert_pre_call(db, api_request_id=rid, session_id=rid, turn_id=rid,
+                                 ts=1, model="m", provider="p", request_hash="h",
+                                 buckets={"system_prompt": 15})
+            core.complete_post_call(db, api_request_id=rid,
+                                    usage=dict(usage, cache_read_tokens=80, cache_write_tokens=10))
+            payload = core.rollup_session(db, rid)
+        assert json.loads(payload["totals_json"])["input"] == expected
+        assert json.loads(payload["totals_json"])["billed"] == expected + 90
+        assert abs(json.loads(payload["buckets_json"])["system_prompt"] - expected - 90) < 1e-6

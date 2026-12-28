@@ -64,3 +64,7 @@ No core residue beyond the plugin's own DB file.
 ```
 
 Architecture: two processes share `~/.hermes/token_lens.db` (WAL). The recorder (`__init__.py`) runs agent-side via hooks and never blocks the conversation loop (fail-open + circuit breaker). The dashboard API (`dashboard/plugin_api.py`) runs in the dashboard process. Shared logic lives in `token_lens_core.py`.
+
+### Accounting notes
+
+New recordings count cache reads and writes once. Older stored calls lack the original usage payload, so their historical totals are left unchanged. Tool schema attribution estimates the assembled definitions available to the host. A different request-specific toolset can still affect the estimate. If the counts disagree, the recorder omits the schema split to avoid charging for the full registry.

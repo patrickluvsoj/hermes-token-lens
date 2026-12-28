@@ -380,6 +380,10 @@ def load_rules(conn: sqlite3.Connection) -> Tuple[int, Dict[str, Any]]:
 
 
 def mcp_server_for_tool(tool_name: str, rules: Dict[str, Any]) -> Optional[str]:
+    # Support current names even with pre-existing single-underscore rules.
+    if (tool_name or "").startswith("mcp__"):
+        server, sep, tool = tool_name[5:].partition("__")
+        return server if sep and tool and re.fullmatch(r"[A-Za-z0-9_.-]+", server) else None
     pattern = rules.get("mcp_tool_prefix") or DEFAULT_RULES["mcp_tool_prefix"]
     m = re.match(pattern, tool_name or "")
     return m.group(1) if m else None
@@ -623,9 +627,14 @@ def complete_post_call(
             )
         return
 
-    actual_input = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     cache_read = int(usage.get("cache_read_tokens") or 0)
     cache_write = int(usage.get("cache_write_tokens") or 0)
+    # Hermes canonical input excludes cache, even when exactly zero (#4).
+    # A prompt-only summary supplies the inclusive total.
+    uncached = usage.get("input_tokens")
+    if uncached is None:
+        uncached = int(usage.get("prompt_tokens") or 0) - cache_read - cache_write
+    actual_input = max(0, int(uncached))
     output = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
     reasoning = int(usage.get("reasoning_tokens") or 0)
     # Billed prompt side = input + cache buckets (normalize_usage keeps
