@@ -369,7 +369,10 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
         purposes[purpose] = {"input": ti, "output": to}
 
     def checkpoint(status, accepted=0, error=None):
-        # Call inside the same write transaction as the published cards.
+        # Losing a lease while a host call is in flight must roll back publication.
+        if not conn.execute("SELECT 1 FROM analysis_runs WHERE run_id=? AND status='running'",
+                            (run_id,)).fetchone():
+            raise RuntimeError("analysis claim expired")
         conn.execute(
             "UPDATE suggestion_runs SET tokens_input=?, tokens_output=?,"
             " rubric_version=?, model=?, purpose_breakdown_json=? WHERE id=?",
@@ -460,7 +463,10 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
         purposes[f"token-lens.{stage}.error"] = {"type": name, "message": str(exc)[:500]}
         logger.warning("token-lens: %s failed (%s)", stage, name)
         with core.write_txn(conn):
-            checkpoint("failed", error=exc)
+            if conn.execute("SELECT 1 FROM analysis_runs WHERE run_id=? AND status='running'",
+                            (run_id,)).fetchone():
+                checkpoint("failed", error=exc)
+                conn.execute("UPDATE suggestion_runs SET watermark=NULL WHERE id=?", (run_id,))
         return {"status": "skipped", "reason": f"LLM unavailable: {name}: {exc}",
                 "run_id": run_id, "tokens": spent_in + spent_out, "shown": 0, "hidden": 0}
 

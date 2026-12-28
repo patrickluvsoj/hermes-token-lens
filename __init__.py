@@ -397,11 +397,16 @@ def _llm_facade():
 def _run_llm_if_due(conn, *, manual: bool = False) -> Optional[Dict[str, Any]]:
     """Gated LLM refresh. Manual requests bypass refresh_every but keep
     min_sessions (plan §Suggestion engine); auto runs honor both."""
+    cfg = _RECORDER.config()
+    mode = core.analysis_mode(cfg)
+    if mode == "disabled" or (mode == "manual" and not manual):
+        return {"status": "skipped", "reason": "AI analysis is " + mode}
+    with core.write_txn(conn):
+        core.expire_analysis(conn)
     llm = _llm_facade()
     if llm is None:
         return {"status": "skipped",
                 "reason": "AI suggestions unavailable (no LLM configured) — deterministic findings only"}
-    cfg = _RECORDER.config()
     ok, reason = core.gate_check(
         conn, kind="llm",
         min_sessions=int(cfg.get("min_sessions", 10)),
@@ -438,8 +443,7 @@ def _run_detectors_if_due(conn) -> None:
 
 
 def _drain_refresh_queue(conn) -> None:
-    """Claim + execute pending refresh requests. M1: detector refreshes only;
-    LLM generation arrives in M2 (executes via ctx.llm on this same path)."""
+    """Execute each claimed request once, using the host-owned LLM facade."""
     with core.write_txn(conn):
         core.reclaim_stuck_refreshes(conn)
     rows = conn.execute(
@@ -516,6 +520,8 @@ def _atexit_flush() -> None:
 def _cli_setup(subparser) -> None:
     sub = subparser.add_subparsers(dest="token_lens_cmd")
     refresh = sub.add_parser("refresh", help="Run a suggestion refresh now (honors gates)")
+    refresh.add_argument("--queue-only", action="store_true",
+                         help="process queued dashboard requests without initiating another run")
     refresh.add_argument("--force", action="store_true",
                          help="testing override: bypass ALL gates")
 
@@ -523,7 +529,7 @@ def _cli_setup(subparser) -> None:
 def _cli_handler(args) -> None:
     """`hermes token-lens refresh` — manual/cron entry point (plan T11).
 
-    Connects, drains the queue, then runs a manual-semantics refresh
+    Drains the queue OR runs one manual refresh
     (bypasses refresh_every, keeps min_sessions; --force bypasses all gates
     for testing). Prints a one-line result."""
     cmd = getattr(args, "token_lens_cmd", None)
@@ -536,7 +542,9 @@ def _cli_handler(args) -> None:
         print(f"token-lens: cannot open DB: {exc}")
         return
     try:
-        _drain_refresh_queue(conn)
+        if getattr(args, "queue_only", False):
+            _drain_refresh_queue(conn)
+            return
         cfg = _RECORDER.config()
         ok, reason = core.gate_check(
             conn, kind="detector",
@@ -545,6 +553,9 @@ def _cli_handler(args) -> None:
         )
         if ok:
             _run_detectors_if_due(conn)
+        if core.analysis_mode(cfg) == "disabled":
+            print("token-lens: AI analysis disabled")
+            return
         if getattr(args, "force", False):
             llm = _llm_facade()
             if llm is None:

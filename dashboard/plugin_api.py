@@ -35,7 +35,6 @@ import token_lens_core as core  # noqa: E402
 
 router = APIRouter()
 
-MANUAL_REFRESH_COOLDOWN = 3600.0  # 1 hour (plan §Suggestion engine)
 SWEEP_DEBOUNCE = 30.0
 MAX_SUGGESTIONS_SHOWN = 5
 
@@ -366,6 +365,17 @@ def suggestions() -> Dict[str, Any]:
     try:
         _schedule_sweep()
         cfg = _config()
+        # Only acquire a write lock on reads when a worker may have died.
+        cutoff = time.time() - core.RUN_LEASE_S
+        if conn.execute("SELECT 1 FROM analysis_runs a JOIN suggestion_runs r ON r.id=a.run_id "
+                        "WHERE a.status='running' AND r.ts < ? UNION ALL "
+                        "SELECT 1 FROM refresh_requests WHERE status='running' AND started_at < ?",
+                        (cutoff, cutoff)).fetchone():
+            with core.write_txn(conn):
+                core.expire_analysis(conn)
+                core.reclaim_stuck_refreshes(conn)
+        # One snapshot for cards, gates and both refresh state machines.
+        conn.execute("BEGIN")
         # latest row per fingerprint
         rows = conn.execute(
             """
@@ -421,7 +431,17 @@ def suggestions() -> Dict[str, Any]:
                 "tokens_output": llm_run_row["tokens_output"],
                 "error": error,
             }
+        manual, wait = core.manual_state(conn)
+        last_success = core.latest_analysis(conn, successful=True)
+        observed = core.recorder_observed_session_count(conn)
+        remaining = max(0, int(cfg["min_sessions"]) - observed)
+        if last_success:
+            remaining = max(remaining, last_success["sessions_in_scope"] +
+                            int(cfg["refresh_every"]) - observed)
         return {
+            "analysis": {"latest": core.latest_analysis(conn), "last_success": last_success,
+                         "manual": manual, "retry_after_s": wait, "mode": core.analysis_mode(cfg),
+                         "next_in": remaining},
             "suggestions": shown[: int(cfg["max_suggestions_shown"])],
             "hidden_count": hidden_count,
             "acted_on": acted,
@@ -449,17 +469,13 @@ def refresh() -> Dict[str, Any]:
     keep min_sessions and a 1-hour cooldown."""
     conn = _conn()
     try:
-        last = conn.execute(
-            "SELECT requested_at FROM refresh_requests WHERE source='manual' "
-            "ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if last and time.time() - last["requested_at"] < MANUAL_REFRESH_COOLDOWN:
-            wait = int(MANUAL_REFRESH_COOLDOWN - (time.time() - last["requested_at"]))
-            raise HTTPException(status_code=429, detail={
-                "error": "cooldown", "retry_after_s": wait,
-                "message": f"manual refresh cooldown — try again in {wait // 60 + 1} min",
-            })
         with core.write_txn(conn):
+            core.expire_analysis(conn)
+            core.reclaim_stuck_refreshes(conn)
+            state, wait = core.manual_state(conn)
+            if state != "ready":
+                raise HTTPException(status_code=429 if state != "unchanged" else 409,
+                                    detail={"error": state, "retry_after_s": wait})
             cur = conn.execute(
                 "INSERT INTO refresh_requests (requested_at, source) VALUES (?, 'manual')",
                 (time.time(),),
@@ -469,7 +485,7 @@ def refresh() -> Dict[str, Any]:
             "queued": True,
             "request_id": cur.lastrowid,
             "spawned": spawned,
-            "message": ("refresh running — results in ~1 min" if spawned
+            "message": ("refresh queued" if spawned
                         else "refresh queued — runs at next session activity"),
         }
     finally:
@@ -494,7 +510,7 @@ def _spawn_refresh_process() -> bool:
             f"\n=== refresh spawned {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode()
         )
         subprocess.Popen(
-            [sys.executable, "-m", "hermes_cli.main", "token-lens", "refresh"],
+            [sys.executable, "-m", "hermes_cli.main", "token-lens", "refresh", "--queue-only"],
             stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
             env={**os.environ, "HERMES_NONINTERACTIVE": "1"},
             start_new_session=True,

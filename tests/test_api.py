@@ -172,7 +172,7 @@ def test_manual_refresh_queues_then_cooldown(client):
     r = c.post("/api/plugins/token-lens/suggestions/refresh")
     assert r.status_code == 200 and r.json()["queued"] is True
     r2 = c.post("/api/plugins/token-lens/suggestions/refresh")
-    assert r2.status_code == 429  # 1h cooldown
+    assert r2.status_code == 429  # already queued
 
 
 # -- backfill job ----------------------------------------------------------------

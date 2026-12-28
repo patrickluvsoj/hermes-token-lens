@@ -221,3 +221,35 @@ def test_publish_rolls_back_all_cards_on_error(db):
     assert engine.run_llm_refresh(db, llm, CFG)["status"] == "skipped"
     assert not db.execute("SELECT * FROM suggestions").fetchall()
     assert db.execute("SELECT stage FROM analysis_runs").fetchone()[0] == "publish"
+
+
+def test_retry_releases_only_failed_watermark(db):
+    _seed_sessions(db)
+    engine.run_llm_refresh(db, FakeLlm([TimeoutError("slow")]), CFG)
+    assert core.manual_state(db)[0] == "cooldown"
+    with core.write_txn(db):
+        db.execute("UPDATE analysis_runs SET completed_at=completed_at-61")
+    assert core.manual_state(db)[0] == "ready"
+    assert not core.gate_check(db, kind="llm", min_sessions=10, refresh_every=5)[0]
+    assert core.gate_check(db, kind="llm", min_sessions=10)[0]
+    engine.run_llm_refresh(db, FakeLlm([({"suggestions": []}, 10, 20)]), CFG)
+    assert core.manual_state(db)[0] == "unchanged"
+    assert core.latest_analysis(db, successful=True)["window_sessions"] == 10
+    assert db.execute("SELECT count(*) FROM suggestion_runs").fetchone()[0] == 2
+
+
+def test_overlap_and_abandoned_run(db):
+    _seed_sessions(db)
+    with core.write_txn(db):
+        rid = core.begin_suggestion_run(db, kind="llm")
+        db.execute("INSERT INTO analysis_runs(run_id,status,stage) VALUES (?,'running','evaluate')",
+                   (rid,))
+    _seed_sessions(db, 11)
+    llm = FakeLlm([({"suggestions": []}, 10, 20)])
+    assert engine.run_llm_refresh(db, llm, CFG)["status"] == "skipped"
+    assert not llm.calls
+    with core.write_txn(db):
+        db.execute("UPDATE suggestion_runs SET ts=ts-2000")
+        core.expire_analysis(db)
+    assert core.latest_analysis(db)["error_type"] == "Interrupted"
+    assert core.manual_state(db)[0] == "cooldown"
