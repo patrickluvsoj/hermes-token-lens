@@ -348,55 +348,49 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     with core.write_txn(conn):
         run_id = core.begin_suggestion_run(conn, kind="llm")
+        if run_id is not None:
+            conn.execute("INSERT INTO analysis_runs(run_id,status,stage) VALUES (?, 'running', 'suggest')",
+                         (run_id,))
     if run_id is None:
         return {"status": "skipped", "reason": "watermark already ran at this session count"}
 
-    inputs = build_inputs(conn)
-    try:
-        guidelines = GUIDELINES_PATH.read_text(encoding="utf-8")
-    except Exception:
-        guidelines = "Generate evidence-cited token-reduction suggestions. Empty list is valid."
-    rubric_version, rubric_md = active_rubric(conn)
-
-    spent_in = spent_out = 0
+    stage = "suggest"
+    model_used = ""
+    rubric_version = spent_in = spent_out = 0
+    window_sessions = None
+    candidates = []
     purposes: Dict[str, Dict[str, Any]] = {}
 
-    def record_failure(stage: str, exc: Exception) -> None:
-        """Persist WHY an LLM stage failed onto the run row (#6): the run
-        kept model=''/0 tokens and no reason, so every failure looked like
-        an unexplained timeout in the UI and left nothing to debug."""
-        purposes[f"{stage}.error"] = {
-            "type": type(exc).__name__,
-            "message": str(exc)[:500],
-        }
-        logger.warning(
-            "token-lens: LLM refresh %s failed (%s): %s",
-            stage, type(exc).__name__, exc,
-        )
-
-    def record_usage(purpose: str, usage: Any) -> None:
+    def record_usage(purpose, usage):
         nonlocal spent_in, spent_out
         ti, to = _usage_tokens(usage)
         spent_in += ti
         spent_out += to
         purposes[purpose] = {"input": ti, "output": to}
 
-    def finish(status: str, reason: str = "", shown: int = 0, hidden: int = 0) -> Dict[str, Any]:
-        with core.write_txn(conn):
-            conn.execute(
-                "UPDATE suggestion_runs SET tokens_input=?, tokens_output=?,"
-                " rubric_version=?, model=?, purpose_breakdown_json=? WHERE id=?",
-                (spent_in, spent_out, rubric_version, model_used,
-                 json.dumps(purposes), run_id),
-            )
-        return {"status": status, "reason": reason, "run_id": run_id,
-                "shown": shown, "hidden": hidden,
-                "tokens": spent_in + spent_out}
+    def checkpoint(status, accepted=0, error=None):
+        # Call inside the same write transaction as the published cards.
+        conn.execute(
+            "UPDATE suggestion_runs SET tokens_input=?, tokens_output=?,"
+            " rubric_version=?, model=?, purpose_breakdown_json=? WHERE id=?",
+            (spent_in, spent_out, rubric_version, model_used, json.dumps(purposes), run_id),
+        )
+        conn.execute(
+            "UPDATE analysis_runs SET status=?, stage=?, completed_at=?, window_sessions=?,"
+            " candidate_count=?, accepted_count=?, error_type=?, error_message=? WHERE run_id=?",
+            (status, stage, None if status == "running" else time.time(), window_sessions,
+             len(candidates), accepted, type(error).__name__ if error else None,
+             str(error)[:500] if error else None, run_id),
+        )
 
-    model_used = ""
-
-    # ---- generation (purpose=token-lens.suggest) ----------------------------
     try:
+        inputs = build_inputs(conn)
+        window_sessions = inputs["sessions"]
+        try:
+            guidelines = GUIDELINES_PATH.read_text(encoding="utf-8")
+        except OSError:
+            guidelines = "Generate evidence-cited token-reduction suggestions. Empty list is valid."
+        rubric_version, rubric_md = active_rubric(conn)
         gen = llm.complete_structured(
             instructions=(
                 "Generate token-reduction suggestions for this Hermes user "
@@ -416,72 +410,106 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
         model_used = getattr(gen, "model", "") or ""
         record_usage("token-lens.suggest", getattr(gen, "usage", None))
-    except Exception as exc:
-        record_failure("token-lens.suggest", exc)
-        return finish("skipped", f"LLM unavailable: {type(exc).__name__}: {exc}")
+        parsed = getattr(gen, "parsed", None)
+        items = parsed.get("suggestions") if isinstance(parsed, dict) else None
+        if not isinstance(items, list) or not all(_valid_candidate(item) for item in items):
+            raise ValueError("Invalid generation response")
+        candidates = items
+        if spent_in + spent_out > budget:
+            raise ValueError("meta budget exceeded after generation")
 
-    parsed = getattr(gen, "parsed", None)
-    if not isinstance(parsed, dict):
-        return finish("skipped", "generation returned no valid JSON")
-    candidates: List[Dict[str, Any]] = [
-        c for c in parsed.get("suggestions", []) if isinstance(c, dict)
-    ]
-
-    # rule proposals: at most one per refresh cycle (plan §self-improvement)
-    if evolve:
-        for proposal in (parsed.get("rule_proposals") or [])[:1]:
-            if isinstance(proposal, dict):
-                apply_rule_proposal(conn, proposal)
-
-    if not candidates:
-        return finish("done", "no candidates (clean bill of health)")
-
-    if spent_in + spent_out > budget:
-        # Budget blown on generation alone: never spend more; nothing shows.
-        return finish("skipped",
-                      f"meta budget exceeded ({spent_in + spent_out} > {budget}) — refresh aborted")
-
-    # ---- evaluation (purpose=token-lens.evaluate) ----------------------------
-    scores_by_index: Dict[int, Dict[str, Any]] = {}
-    try:
-        ev = llm.complete_structured(
-            instructions=(
-                "Score each suggestion 0-10 against the rubric. Be strict: "
-                "evidence must reference the aggregates; savings must be "
-                "credible. Optionally propose ONE rubric amendment with a "
-                "rationale (only if a scoring blind spot showed up)."
-            ),
-            input=[
-                {"type": "text", "text": "RUBRIC (v%d):\n%s" % (rubric_version, rubric_md)},
-                {"type": "text", "text": "AGGREGATES:\n" + json.dumps(inputs, indent=1)},
-                {"type": "text", "text": "SUGGESTIONS:\n" + json.dumps(
-                    [{k: c.get(k) for k in ("title", "target", "category", "evidence",
-                                             "est_savings_pct", "risk", "plan_steps")}
-                     for c in candidates], indent=1)},
-            ],
-            json_schema=EVALUATION_SCHEMA,
-            schema_name="token_lens_scores",
-            max_tokens=2000,
-            timeout=timeout,
-            purpose="token-lens.evaluate",
-        )
-        record_usage("token-lens.evaluate", getattr(ev, "usage", None))
-        ev_parsed = getattr(ev, "parsed", None)
-        if isinstance(ev_parsed, dict):
-            for s in ev_parsed.get("scores", []):
-                if isinstance(s, dict) and "index" in s:
-                    scores_by_index[int(s["index"])] = s
+        scores_by_index = {}
+        amendment = None
+        if candidates:
+            stage = "evaluate"
+            with core.write_txn(conn):
+                checkpoint("running")
+            ev = llm.complete_structured(
+                instructions=(
+                    "Score each suggestion once (zero-based index) 0-10 against the rubric. Be strict: "
+                    "evidence must reference the aggregates; savings must be "
+                    "credible. Optionally propose ONE rubric amendment with a "
+                    "rationale (only if a scoring blind spot showed up)."
+                ),
+                input=[
+                    {"type": "text", "text": "RUBRIC (v%d):\n%s" % (rubric_version, rubric_md)},
+                    {"type": "text", "text": "AGGREGATES:\n" + json.dumps(inputs, indent=1)},
+                    {"type": "text", "text": "SUGGESTIONS:\n" + json.dumps(
+                        [{k: c.get(k) for k in ("title", "target", "category", "evidence",
+                                                 "est_savings_pct", "risk", "plan_steps")}
+                         for c in candidates], indent=1)},
+                ],
+                json_schema=EVALUATION_SCHEMA,
+                schema_name="token_lens_scores",
+                max_tokens=2000,
+                timeout=timeout,
+                purpose="token-lens.evaluate",
+            )
+            record_usage("token-lens.evaluate", getattr(ev, "usage", None))
+            ev_parsed = getattr(ev, "parsed", None)
+            scores = ev_parsed.get("scores") if isinstance(ev_parsed, dict) else None
+            scores_by_index = _validated_scores(scores, len(candidates))
             amendment = ev_parsed.get("rubric_amendment")
-            if evolve and isinstance(amendment, dict):
-                apply_rubric_amendment(
-                    conn,
-                    rubric_md=str(amendment.get("rubric_md", "")),
-                    rationale=str(amendment.get("rationale", "")),
-                )
-    except Exception as exc:
-        record_failure("token-lens.evaluate", exc)
 
-    # ---- insert (inheritance applies; unevaluated candidates stay hidden) ----
+        stage = "publish"
+        with core.write_txn(conn):
+            shown, hidden = _publish(conn, run_id, candidates, scores_by_index, threshold)
+            checkpoint("done", shown)
+    except Exception as exc:
+        name = type(exc).__name__
+        purposes[f"token-lens.{stage}.error"] = {"type": name, "message": str(exc)[:500]}
+        logger.warning("token-lens: %s failed (%s)", stage, name)
+        with core.write_txn(conn):
+            checkpoint("failed", error=exc)
+        return {"status": "skipped", "reason": f"LLM unavailable: {name}: {exc}",
+                "run_id": run_id, "tokens": spent_in + spent_out, "shown": 0, "hidden": 0}
+
+    # A failed analysis must never change the rules or rubric. Evolution is
+    # optional and must not invalidate a successfully published analysis.
+    if evolve:
+        try:
+            for proposal in (parsed.get("rule_proposals") or [])[:1]:
+                if isinstance(proposal, dict):
+                    apply_rule_proposal(conn, proposal)
+            if isinstance(amendment, dict):
+                apply_rubric_amendment(conn, rubric_md=str(amendment.get("rubric_md", "")),
+                                      rationale=str(amendment.get("rationale", "")))
+        except Exception:
+            logger.warning("token-lens: could not apply optional evolution", exc_info=True)
+    return {"status": "done", "reason": "" if candidates else "no candidates (clean bill of health)",
+            "run_id": run_id, "tokens": spent_in + spent_out, "shown": shown, "hidden": hidden}
+
+
+def _valid_candidate(item):
+    if not isinstance(item, dict):
+        return False
+    steps = item.get("plan_steps")
+    savings = item.get("est_savings_pct")
+    return (all(isinstance(item.get(k), str) and item[k].strip()
+                for k in ("title", "category", "target", "evidence"))
+            and core.canonical_fingerprint(item["target"])
+            and item.get("risk") in ("low", "medium", "high")
+            and type(savings) in (int, float) and 0 <= savings <= 100
+            and isinstance(steps, list) and steps
+            and all(isinstance(step, str) and step.strip() for step in steps))
+
+
+def _validated_scores(scores, count):
+    if not isinstance(scores, list) or len(scores) != count:
+        raise ValueError("Incomplete evaluation")
+    result = {}
+    for score in scores:
+        index = score.get("index") if isinstance(score, dict) else None
+        if type(index) is not int or not 0 <= index < count or index in result:
+            raise ValueError("Invalid or repeated evaluation index")
+        total = score.get("total")
+        if type(total) not in (float, int) or not 0 <= total <= 10:
+            raise ValueError("Invalid evaluation score")
+        result[index] = score
+    return result
+
+
+def _publish(conn, run_id, candidates, scores_by_index, threshold):
     shown = hidden = 0
     for i, cand in enumerate(candidates):
         score = scores_by_index.get(i, {})
@@ -501,28 +529,26 @@ def run_llm_refresh(conn, llm, cfg: Dict[str, Any]) -> Dict[str, Any]:
         # dismiss/done inheritance works across kinds.
         fingerprint = core.canonical_fingerprint(
             str(cand.get("target", cand.get("title", ""))))
-        with core.write_txn(conn):
-            sid = core.insert_suggestion(
-                conn, run_id=run_id, fingerprint=fingerprint,
-                title=str(cand.get("title", ""))[:200],
-                evidence=evidence, plan_md=plan_md, category=category,
-                est_savings_pct=max(0.0, float(cand.get("est_savings_pct", 0))),
-                risk=str(cand.get("risk", "medium")),
-                kind="llm", scores=score,
-            )
-            if not passes:
-                # below threshold (or unevaluated): hidden unless inheritance
-                # already retired it (done/dismissed stay as inherited)
-                row = conn.execute(
-                    "SELECT status FROM suggestions WHERE id=?", (sid,)
-                ).fetchone()
-                if row["status"] == "shown":
-                    conn.execute(
-                        "UPDATE suggestions SET status='hidden' WHERE id=?", (sid,)
-                    )
+        sid = core.insert_suggestion(
+            conn, run_id=run_id, fingerprint=fingerprint,
+            title=str(cand.get("title", ""))[:200],
+            evidence=evidence, plan_md=plan_md, category=category,
+            est_savings_pct=max(0.0, float(cand.get("est_savings_pct", 0))),
+            risk=str(cand.get("risk", "medium")),
+            kind="llm", scores=score,
+        )
+        if not passes:
+            # below threshold (or unevaluated): hidden unless inheritance
+            # already retired it (done/dismissed stay as inherited)
+            row = conn.execute(
+                "SELECT status FROM suggestions WHERE id=?", (sid,)
+            ).fetchone()
+            if row["status"] == "shown":
+                conn.execute(
+                    "UPDATE suggestions SET status='hidden' WHERE id=?", (sid,)
+                )
         if passes:
             shown += 1
         else:
             hidden += 1
-
-    return finish("done", shown=shown, hidden=hidden)
+    return shown, hidden
